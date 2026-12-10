@@ -144,6 +144,16 @@ def get_announcement_text(announcement):
     ).strip() or "New Google Classroom announcement"
 
 
+def get_announcement_text_key(text):
+    return " ".join(text.split()).casefold()
+
+
+def is_duplicate_announcement(announcement, seen_text_keys):
+    return get_announcement_text_key(
+        get_announcement_text(announcement)
+    ) in seen_text_keys
+
+
 def limit_embed_text(text, limit):
     if len(text) <= limit:
         return text
@@ -586,6 +596,11 @@ def check_classroom():
         return
 
     new_count = 0
+    seen_text_keys = {
+        get_announcement_text_key(get_seen_text(record))
+        for record in seen.values()
+        if get_seen_text(record).strip()
+    }
 
     for course, announcement, course_members in all_announcements:
 
@@ -609,11 +624,27 @@ def check_classroom():
         if announcement_id in seen and announcement_version <= previous_version:
             continue
 
+        if is_duplicate_announcement(announcement, seen_text_keys):
+            seen[announcement_id] = {
+                "version": announcement_version,
+                "text": get_announcement_text(announcement),
+            }
+            print(
+                f"Skipping duplicate Classroom announcement: "
+                f"{course.get('name')}"
+            )
+            continue
+
         event_type = "UPDATED" if announcement_id in seen else "NEW"
         print(f"{event_type} Classroom announcement: {course.get('name')}")
 
         announcement["_previous_text"] = previous_text
         if send_to_discord(course, announcement, course_members, drive_service):
+            seen_text_keys.add(
+                get_announcement_text_key(
+                    get_announcement_text(announcement)
+                )
+            )
             seen[announcement_id] = {
                 "version": announcement_version,
                 "text": get_announcement_text(announcement),

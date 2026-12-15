@@ -1,7 +1,7 @@
 import io
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -54,6 +54,8 @@ CLASSROOM_COURSE_FILTER = os.environ.get(
     "CLASSROOM_COURSE_FILTER",
     ""
 ).strip()  
+
+DUPLICATE_TEXT_WINDOW = timedelta(hours=1)
 
 
 def get_credentials():
@@ -148,10 +150,65 @@ def get_announcement_text_key(text):
     return " ".join(text.split()).casefold()
 
 
-def is_duplicate_announcement(announcement, seen_text_keys):
-    return get_announcement_text_key(
-        get_announcement_text(announcement)
-    ) in seen_text_keys
+def parse_classroom_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+
+    try:
+        timestamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+
+    return timestamp.astimezone(timezone.utc)
+
+
+def get_announcement_created_at(announcement):
+    return parse_classroom_timestamp(
+        announcement.get("creationTime") or announcement.get("updateTime", "")
+    )
+
+
+def get_seen_created_at(record):
+    if isinstance(record, dict):
+        value = record.get("created_at") or record.get("version", "")
+    else:
+        value = record
+
+    return parse_classroom_timestamp(value)
+
+
+def is_duplicate_announcement(announcement, course_id, seen_text_times):
+    announcement_time = get_announcement_created_at(announcement)
+    if announcement_time is None:
+        print(
+            "Cannot time-check duplicate Classroom announcement "
+            f"{announcement.get('id', 'unknown')}: missing or invalid timestamp."
+        )
+        return False
+
+    text_key = get_announcement_text_key(get_announcement_text(announcement))
+    announcement_id = announcement.get("id", "")
+    existing_notices = seen_text_times.get(text_key, [])
+    return any(
+        seen_course_id != course_id
+        and seen_id != announcement_id
+        and abs(announcement_time - seen_time) < DUPLICATE_TEXT_WINDOW
+        for seen_course_id, seen_id, seen_time in existing_notices
+    )
+
+
+def add_announcement_text_time(announcement, course_id, seen_text_times):
+    announcement_time = get_announcement_created_at(announcement)
+    if announcement_time is None:
+        return
+
+    text_key = get_announcement_text_key(get_announcement_text(announcement))
+    seen_text_times.setdefault(text_key, []).append(
+        (course_id, announcement.get("id", ""), announcement_time)
+    )
 
 
 def limit_embed_text(text, limit):
@@ -577,13 +634,18 @@ def check_classroom():
 
         seen = {
             announcement["id"]: {
+                "course_id": course.get("id", ""),
                 "version": announcement.get(
                     "updateTime",
                     announcement.get("creationTime", "")
                 ),
+                "created_at": (
+                    announcement.get("creationTime")
+                    or announcement.get("updateTime", "")
+                ),
                 "text": get_announcement_text(announcement),
             }
-            for _, announcement, _ in all_announcements
+            for course, announcement, _ in all_announcements
         }
 
         save_seen(seen)
@@ -595,12 +657,47 @@ def check_classroom():
 
         return
 
+    for course, announcement, _ in all_announcements:
+        announcement_id = announcement["id"]
+        if announcement_id not in seen:
+            continue
+
+        record = seen[announcement_id]
+        if not isinstance(record, dict):
+            record = {
+                "version": get_seen_version(record),
+                "text": get_seen_text(record),
+            }
+            seen[announcement_id] = record
+
+        record.setdefault("course_id", course.get("id", ""))
+        record.setdefault(
+            "created_at",
+            announcement.get("creationTime") or announcement.get("updateTime", ""),
+        )
+        if not record.get("text"):
+            record["text"] = get_announcement_text(announcement)
+        if not record.get("version"):
+            record["version"] = announcement.get(
+                "updateTime",
+                announcement.get("creationTime", "")
+            )
+
     new_count = 0
-    seen_text_keys = {
-        get_announcement_text_key(get_seen_text(record))
-        for record in seen.values()
-        if get_seen_text(record).strip()
-    }
+    seen_text_times = {}
+    for announcement_id, record in seen.items():
+        announcement_text = get_seen_text(record)
+        announcement_time = get_seen_created_at(record)
+        course_id = record.get("course_id", "") if isinstance(record, dict) else ""
+        if (
+            announcement_text.strip()
+            and announcement_time is not None
+            and course_id
+        ):
+            text_key = get_announcement_text_key(announcement_text)
+            seen_text_times.setdefault(text_key, []).append(
+                (course_id, announcement_id, announcement_time)
+            )
 
     for course, announcement, course_members in all_announcements:
 
@@ -614,21 +711,21 @@ def check_classroom():
         previous_version = get_seen_version(previous_record)
         previous_text = get_seen_text(previous_record)
 
-        if announcement_id in seen and previous_version == "":
-            seen[announcement_id] = {
-                "version": announcement_version,
-                "text": get_announcement_text(announcement),
-            }
-            previous_version = announcement_version
-
         if announcement_id in seen and announcement_version <= previous_version:
             continue
 
-        if is_duplicate_announcement(announcement, seen_text_keys):
+        course_id = course.get("id", "")
+        if is_duplicate_announcement(announcement, course_id, seen_text_times):
             seen[announcement_id] = {
+                "course_id": course_id,
                 "version": announcement_version,
+                "created_at": (
+                    announcement.get("creationTime")
+                    or announcement.get("updateTime", "")
+                ),
                 "text": get_announcement_text(announcement),
             }
+            add_announcement_text_time(announcement, course_id, seen_text_times)
             print(
                 f"Skipping duplicate Classroom announcement: "
                 f"{course.get('name')}"
@@ -640,13 +737,14 @@ def check_classroom():
 
         announcement["_previous_text"] = previous_text
         if send_to_discord(course, announcement, course_members, drive_service):
-            seen_text_keys.add(
-                get_announcement_text_key(
-                    get_announcement_text(announcement)
-                )
-            )
+            add_announcement_text_time(announcement, course_id, seen_text_times)
             seen[announcement_id] = {
+                "course_id": course_id,
                 "version": announcement_version,
+                "created_at": (
+                    announcement.get("creationTime")
+                    or announcement.get("updateTime", "")
+                ),
                 "text": get_announcement_text(announcement),
             }
             new_count += 1

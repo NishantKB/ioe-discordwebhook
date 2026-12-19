@@ -27,6 +27,8 @@ SCOPES = [
     "https://www.googleapis.com/auth/classroom.courses.readonly",
     "https://www.googleapis.com/auth/classroom.rosters.readonly",
     "https://www.googleapis.com/auth/classroom.announcements.readonly",
+    "https://www.googleapis.com/auth/classroom.coursework.students.readonly",
+    "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
     "https://www.googleapis.com/auth/drive.readonly"
 ]
 
@@ -34,6 +36,7 @@ BASE_DIR = Path(__file__).parent
 
 TOKEN_FILE = BASE_DIR / "token.json"
 STATE_FILE = BASE_DIR / "classroom_seen.json"
+STATE_METADATA_KEY = "__classroom_state__"
 FOOTER_ICON_FILE = BASE_DIR / "adv2.png"
 
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
@@ -144,11 +147,81 @@ def get_seen_text(record):
     return ""
 
 
+def get_item_version(item):
+    return item.get("updateTime") or item.get("creationTime", "")
+
+
+def build_seen_record(course, item):
+    return {
+        "course_id": course.get("id", ""),
+        "item_type": item.get("_item_type", "Announcement"),
+        "version": get_item_version(item),
+        "created_at": item.get("creationTime") or item.get("updateTime", ""),
+        "text": get_announcement_text(item),
+    }
+
+
 def get_announcement_text(announcement):
     return announcement.get(
         "text",
         "New Google Classroom announcement"
     ).strip() or "New Google Classroom announcement"
+
+
+def get_coursework_text(coursework):
+    parts = []
+    title = coursework.get("title", "").strip()
+    description = coursework.get("description", "").strip()
+    if title:
+        parts.append(title)
+    if description:
+        parts.append(description)
+
+    max_points = coursework.get("maxPoints")
+    if max_points is not None:
+        parts.append(f"Points: {max_points:g}")
+
+    due_date = coursework.get("dueDate", {})
+    if due_date:
+        year = due_date.get("year", 0)
+        month = due_date.get("month", 0)
+        day = due_date.get("day", 0)
+        due_text = f"Due: {year:04d}-{month:02d}-{day:02d}"
+
+        due_time = coursework.get("dueTime", {})
+        if due_time:
+            hour = due_time.get("hours", 0)
+            minute = due_time.get("minutes", 0)
+            due_text += (
+                f" {hour % 12 or 12}:{minute:02d} "
+                f"{'AM' if hour < 12 else 'PM'}"
+            )
+        parts.append(due_text)
+
+    return "\n\n".join(parts) or "New Google Classroom assignment"
+
+
+def normalize_classroom_item(item, item_type, course_id):
+    normalized_item = dict(item)
+    normalized_item["_item_type"] = item_type
+    normalized_item["_state_id"] = (
+        item["id"]
+        if item_type == "Announcement"
+        else f"{item_type}:{course_id}:{item['id']}"
+    )
+
+    if item_type == "Assignment":
+        normalized_item["text"] = get_coursework_text(item)
+    elif item_type == "Course Material":
+        title = item.get("title", "").strip()
+        description = item.get("description", "").strip()
+        normalized_item["text"] = "\n\n".join(
+            text for text in (title, description) if text
+        ) or "New Google Classroom course material"
+    else:
+        normalized_item["text"] = get_announcement_text(item)
+
+    return normalized_item
 
 
 def get_announcement_text_key(text):
@@ -441,6 +514,40 @@ def get_announcements(service, course_id):
     return announcements
 
 
+def get_coursework(service, course_id):
+    coursework_items = []
+
+    request = service.courses().courseWork().list(
+        courseId=course_id,
+        pageSize=100,
+        courseWorkStates=["PUBLISHED"]
+    )
+
+    while request:
+        response = request.execute()
+        coursework_items.extend(response.get("courseWork", []))
+        request = service.courses().courseWork().list_next(request, response)
+
+    return coursework_items
+
+
+def get_coursework_materials(service, course_id):
+    materials = []
+
+    request = service.courses().courseWorkMaterials().list(
+        courseId=course_id,
+        pageSize=100,
+        courseWorkMaterialStates=["PUBLISHED"]
+    )
+
+    while request:
+        response = request.execute()
+        materials.extend(response.get("courseWorkMaterial", []))
+        request = service.courses().courseWorkMaterials().list_next(request, response)
+
+    return materials
+
+
 def send_to_discord(course, announcement, course_members, drive_service):
 
     webhook_url = CLASSROOM_WEBHOOK_URL or DISCORD_WEBHOOK_URL
@@ -461,6 +568,14 @@ def send_to_discord(course, announcement, course_members, drive_service):
         announcement.get("creatorUserId", ""),
         course_members
     )
+    item_type = announcement.get("_item_type", "Announcement")
+    item_title = course.get("name", "Google Classroom")
+    if item_type != "Announcement":
+        item_title = f"{item_title} • {item_type}"
+    if previous_text:
+        update_label = "EDITED NOTICE" if item_type == "Announcement" else "UPDATED"
+        item_title = f"{item_title} [{update_label}]"
+    item_label = "Notice" if item_type == "Announcement" else item_type
     ping_everyone = should_ping_everyone(course.get("name", ""))
     attachments = build_announcement_attachments(drive_service, announcement)
     footer_icon_bytes = FOOTER_ICON_FILE.read_bytes() if FOOTER_ICON_FILE.exists() else None
@@ -472,11 +587,7 @@ def send_to_discord(course, announcement, course_members, drive_service):
                     "name": "Google Classroom",
                     "icon_url": CLASSROOM_LOGO_URL,
                 },
-                "title": (
-                    f"{course.get('name', 'Google Classroom')} [EDITED NOTICE]"
-                    if previous_text
-                    else course.get("name", "Google Classroom")
-                ),
+                "title": item_title,
                 "url": link,
                 "description": (
                     f"📢 **Previous message:**\n"
@@ -500,7 +611,10 @@ def send_to_discord(course, announcement, course_members, drive_service):
                 ],
                 "color": 0x5865F2,
                 "footer": {
-                    "text": f"• Google Classroom • Course: {course.get('name', 'Google Classroom')} • Notice: {announcement['id']} • Posted on • {posted_at}",
+                    "text": (
+                        f"• Google Classroom • Course: {course.get('name', 'Google Classroom')} "
+                        f"• {item_label}: {announcement['id']} • Posted on • {posted_at}"
+                    ),
                     "icon_url": "attachment://adv2.png" if footer_icon_bytes else CLASSROOM_LOGO_URL
                 }
             }
@@ -525,7 +639,7 @@ def send_to_discord(course, announcement, course_members, drive_service):
 
     print(
         f"New record found and sent time: {get_log_timestamp()} | "
-        f"Classroom announcement {announcement['id']} from {course.get('name')}"
+        f"Classroom {item_type.lower()} {announcement['id']} from {course.get('name')}"
     )
     return True
 
@@ -560,7 +674,7 @@ def check_classroom():
     for course in courses:
         print(f"  - {course.get('name', 'Unknown Course')}")
 
-    all_announcements = []
+    all_items = []
 
     for course in courses:
 
@@ -579,44 +693,42 @@ def check_classroom():
             f"Checking: {course_name}"
         )
 
-        announcements = get_announcements(
-            service,
-            course_id
+        item_groups = (
+            ("Announcement", get_announcements(service, course_id)),
+            ("Assignment", get_coursework(service, course_id)),
+            ("Course Material", get_coursework_materials(service, course_id)),
         )
-
-        for announcement in announcements:
-
-            announcement_id = announcement["id"]
-
-            all_announcements.append(
-                (
-                    course,
-                    announcement,
-                    course_members
+        for item_type, items in item_groups:
+            for item in items:
+                normalized_item = normalize_classroom_item(
+                    item,
+                    item_type,
+                    course_id
                 )
-            )
+                all_items.append((course, normalized_item, course_members))
 
     if TEST_CLASSROOM_LATEST:
-        if not all_announcements:
-            print("No Classroom announcements were found to test.")
+        if not all_items:
+            print("No Classroom posts were found to test.")
             return
 
-        course, announcement, course_members = all_announcements[0]
+        course, item, course_members = all_items[0]
 
         print(
-            f"Test mode: sending latest Classroom announcement {announcement['id']} from {course.get('name')}"
+            f"Test mode: sending latest Classroom {item['_item_type'].lower()} "
+            f"{item['id']} from {course.get('name')}"
         )
 
-        send_to_discord(course, announcement, course_members, drive_service)
+        send_to_discord(course, item, course_members, drive_service)
 
         return
 
     if TEST_CLASSROOM_ANNOUNCEMENT_ID:
         test_target = next(
             (
-                (course, announcement, course_members)
-                for course, announcement, course_members in all_announcements
-                if announcement["id"] == TEST_CLASSROOM_ANNOUNCEMENT_ID
+                (course, item, course_members)
+                for course, item, course_members in all_items
+                if item["id"] == TEST_CLASSROOM_ANNOUNCEMENT_ID
             ),
             None
         )
@@ -630,7 +742,8 @@ def check_classroom():
         course, announcement, course_members = test_target
 
         print(
-            f"Test mode: sending Classroom announcement {announcement['id']} from {course.get('name')}"
+            f"Test mode: sending Classroom {announcement['_item_type'].lower()} "
+            f"{announcement['id']} from {course.get('name')}"
         )
 
         send_to_discord(course, announcement, course_members, drive_service)
@@ -640,59 +753,67 @@ def check_classroom():
     if not seen:
 
         seen = {
-            announcement["id"]: {
-                "course_id": course.get("id", ""),
-                "version": announcement.get(
-                    "updateTime",
-                    announcement.get("creationTime", "")
-                ),
-                "created_at": (
-                    announcement.get("creationTime")
-                    or announcement.get("updateTime", "")
-                ),
-                "text": get_announcement_text(announcement),
-            }
-            for course, announcement, _ in all_announcements
+            item["_state_id"]: build_seen_record(course, item)
+            for course, item, _ in all_items
+        }
+        seen[STATE_METADATA_KEY] = {
+            "coursework_materials_initialized": True
         }
 
         save_seen(seen)
 
         print(
             f"No new record found time: {get_log_timestamp()} | "
-            f"first Classroom run baseline recorded {len(seen)} announcements."
+            f"first Classroom run baseline recorded {len(all_items)} posts."
         )
 
         return
 
-    for course, announcement, _ in all_announcements:
-        announcement_id = announcement["id"]
-        if announcement_id not in seen:
+    metadata = seen.get(STATE_METADATA_KEY, {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    for course, item, _ in all_items:
+        state_id = item["_state_id"]
+        if state_id not in seen:
             continue
 
-        record = seen[announcement_id]
+        record = seen[state_id]
         if not isinstance(record, dict):
             record = {
                 "version": get_seen_version(record),
                 "text": get_seen_text(record),
             }
-            seen[announcement_id] = record
+            seen[state_id] = record
 
         record.setdefault("course_id", course.get("id", ""))
+        record.setdefault("item_type", item.get("_item_type", "Announcement"))
         record.setdefault(
             "created_at",
-            announcement.get("creationTime") or announcement.get("updateTime", ""),
+            item.get("creationTime") or item.get("updateTime", ""),
         )
         if not record.get("text"):
-            record["text"] = get_announcement_text(announcement)
+            record["text"] = get_announcement_text(item)
         if not record.get("version"):
-            record["version"] = announcement.get(
-                "updateTime",
-                announcement.get("creationTime", "")
-            )
+            record["version"] = get_item_version(item)
+
+    baseline_item_ids = set()
+    if not metadata.get("coursework_materials_initialized"):
+        for course, item, _ in all_items:
+            if item["_item_type"] == "Announcement":
+                continue
+
+            state_id = item["_state_id"]
+            if state_id not in seen:
+                seen[state_id] = build_seen_record(course, item)
+                baseline_item_ids.add(state_id)
+
+        metadata["coursework_materials_initialized"] = True
+    seen[STATE_METADATA_KEY] = metadata
 
     new_count = 0
     seen_text_times = {}
-    for announcement_id, record in seen.items():
+    for state_id, record in seen.items():
         announcement_text = get_seen_text(record)
         announcement_time = get_seen_created_at(record)
         course_id = record.get("course_id", "") if isinstance(record, dict) else ""
@@ -703,61 +824,50 @@ def check_classroom():
         ):
             text_key = get_announcement_text_key(announcement_text)
             seen_text_times.setdefault(text_key, []).append(
-                (course_id, announcement_id, announcement_time)
+                (course_id, state_id, announcement_time)
             )
 
-    for course, announcement, course_members in all_announcements:
+    for course, item, course_members in all_items:
 
-        announcement_id = announcement["id"]
-        announcement_version = announcement.get(
-            "updateTime",
-            announcement.get("creationTime", "")
-        )
+        state_id = item["_state_id"]
+        if state_id in baseline_item_ids:
+            continue
 
-        previous_record = seen.get(announcement_id)
+        announcement_id = item["id"]
+        announcement_version = get_item_version(item)
+
+        previous_record = seen.get(state_id)
         previous_version = get_seen_version(previous_record)
         previous_text = get_seen_text(previous_record)
 
-        if announcement_id in seen and announcement_version <= previous_version:
+        if state_id in seen and announcement_version <= previous_version:
             continue
 
         course_id = course.get("id", "")
-        if is_duplicate_announcement(announcement, course_id, seen_text_times):
-            seen[announcement_id] = {
-                "course_id": course_id,
-                "version": announcement_version,
-                "created_at": (
-                    announcement.get("creationTime")
-                    or announcement.get("updateTime", "")
-                ),
-                "text": get_announcement_text(announcement),
-            }
-            add_announcement_text_time(announcement, course_id, seen_text_times)
+        if is_duplicate_announcement(item, course_id, seen_text_times):
+            seen[state_id] = build_seen_record(course, item)
+            add_announcement_text_time(item, course_id, seen_text_times)
             print(
-                f"Skipping duplicate Classroom announcement: "
+                f"Skipping duplicate Classroom {item['_item_type'].lower()}: "
                 f"{course.get('name')}"
             )
             continue
 
-        event_type = "UPDATED" if announcement_id in seen else "NEW"
-        print(f"{event_type} Classroom announcement: {course.get('name')}")
+        event_type = "UPDATED" if state_id in seen else "NEW"
+        print(
+            f"{event_type} Classroom {item['_item_type'].lower()}: "
+            f"{course.get('name')}"
+        )
 
-        announcement["_previous_text"] = previous_text
-        if send_to_discord(course, announcement, course_members, drive_service):
-            add_announcement_text_time(announcement, course_id, seen_text_times)
-            seen[announcement_id] = {
-                "course_id": course_id,
-                "version": announcement_version,
-                "created_at": (
-                    announcement.get("creationTime")
-                    or announcement.get("updateTime", "")
-                ),
-                "text": get_announcement_text(announcement),
-            }
+        item["_previous_text"] = previous_text
+        if send_to_discord(course, item, course_members, drive_service):
+            add_announcement_text_time(item, course_id, seen_text_times)
+            seen[state_id] = build_seen_record(course, item)
             new_count += 1
         else:
             print(
-                f"Keeping Classroom announcement {announcement_id} pending "
+                f"Keeping Classroom {item['_item_type'].lower()} "
+                f"{announcement_id} pending "
                 "because Discord did not accept it."
             )
 
@@ -766,12 +876,12 @@ def check_classroom():
     if new_count == 0:
         print(
             f"No new record found time: {get_log_timestamp()} | "
-            f"0 new Classroom announcement(s)."
+            f"0 new Classroom post(s)."
         )
     else:
         print(
             f"New record found and sent time: {get_log_timestamp()} | "
-            f"{new_count} new Classroom announcement(s)."
+            f"{new_count} new Classroom post(s)."
         )
 
 

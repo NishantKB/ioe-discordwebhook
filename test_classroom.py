@@ -1,16 +1,73 @@
+import json
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 from classroom import (
     add_announcement_text_time,
     build_announcement_attachments,
     get_coursework,
     get_coursework_materials,
+    get_credentials,
     get_announcement_text_key,
     is_duplicate_announcement,
     normalize_classroom_item,
 )
+
+
+class ClassroomCredentialsTests(unittest.TestCase):
+    def test_accepts_google_granted_student_coursework_scope(self):
+        granted_scopes = [
+            "https://www.googleapis.com/auth/classroom.courses.readonly",
+            "https://www.googleapis.com/auth/classroom.rosters.readonly",
+            "https://www.googleapis.com/auth/classroom.announcements.readonly",
+            "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
+            "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
+            "https://www.googleapis.com/auth/drive.readonly",
+        ]
+
+        with TemporaryDirectory() as temporary_directory:
+            token_file = Path(temporary_directory) / "token.json"
+            token_file.write_text(
+                json.dumps({"scopes": granted_scopes}),
+                encoding="utf-8",
+            )
+            credentials = Mock(valid=True)
+            credentials.has_scopes.return_value = True
+
+            with patch("classroom.TOKEN_FILE", token_file), patch.dict(
+                os.environ,
+                {"CI": "true"},
+            ), patch(
+                "classroom.Credentials.from_authorized_user_file",
+                return_value=credentials,
+            ) as load_credentials, patch(
+                "classroom.InstalledAppFlow.from_client_secrets_file"
+            ) as start_oauth:
+                self.assertIs(get_credentials(), credentials)
+
+            load_credentials.assert_called_once()
+            start_oauth.assert_not_called()
+
+    def test_ci_requires_a_pre_authorized_token(self):
+        with TemporaryDirectory() as temporary_directory:
+            token_file = Path(temporary_directory) / "token.json"
+            with patch("classroom.TOKEN_FILE", token_file), patch.dict(
+                os.environ,
+                {"CI": "true"},
+            ), patch(
+                "classroom.InstalledAppFlow.from_client_secrets_file"
+            ) as start_oauth:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "update the GOOGLE_TOKEN_JSON GitHub Actions secret",
+                ):
+                    get_credentials()
+
+            start_oauth.assert_not_called()
 
 
 class ClassroomAnnouncementDeduplicationTests(unittest.TestCase):

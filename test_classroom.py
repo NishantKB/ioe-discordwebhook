@@ -1,8 +1,10 @@
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from classroom import (
     add_announcement_text_time,
+    build_announcement_attachments,
     get_announcement_text_key,
     is_duplicate_announcement,
 )
@@ -132,6 +134,51 @@ class ClassroomAnnouncementDeduplicationTests(unittest.TestCase):
                 "course-a",
                 seen_text_times,
             )
+        )
+
+
+class ClassroomAttachmentTests(unittest.TestCase):
+    def test_xlsx_attachment_is_included_for_discord_upload(self):
+        class FakeRequest:
+            def execute(self):
+                return {
+                    "name": "routine.xlsx",
+                    "mimeType": (
+                        "application/vnd.openxmlformats-officedocument."
+                        "spreadsheetml.sheet"
+                    ),
+                }
+
+        class FakeFiles:
+            def get(self, **kwargs):
+                return FakeRequest()
+
+        class FakeDriveService:
+            def files(self):
+                return FakeFiles()
+
+        announcement = {
+            "materials": [
+                {"driveFile": {"driveFile": {"id": "spreadsheet-id"}}}
+            ]
+        }
+
+        with patch("classroom.download_drive_file", return_value=b"xlsx-data"):
+            attachments = build_announcement_attachments(
+                FakeDriveService(),
+                announcement,
+            )
+
+        self.assertEqual(
+            attachments,
+            [
+                (
+                    "routine.xlsx",
+                    b"xlsx-data",
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet",
+                )
+            ],
         )
 
 

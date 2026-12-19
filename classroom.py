@@ -56,6 +56,11 @@ CLASSROOM_COURSE_FILTER = os.environ.get(
 ).strip()  
 
 DUPLICATE_TEXT_WINDOW = timedelta(hours=1)
+SPREADSHEET_MIME_TYPES = {
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-excel.sheet.macroEnabled.12",
+}
 
 
 def get_credentials():
@@ -317,7 +322,7 @@ def build_announcement_attachments(drive_service, announcement):
         except HttpError as exc:
             print(
                 "Could not read Classroom attachment from Google Drive. "
-                "Enable the Drive API for this Google Cloud project to post PDFs/images."
+                "Enable the Drive API for this Google Cloud project to post attachments."
             )
             print(f"Drive API error: {exc}")
             continue
@@ -337,6 +342,8 @@ def build_announcement_attachments(drive_service, announcement):
         elif mime_type.startswith("image/"):
             extension = Path(file_name).suffix or ".png"
             attachments.append((f"image{extension}", file_bytes, mime_type))
+        elif mime_type in SPREADSHEET_MIME_TYPES:
+            attachments.append((file_name, file_bytes, mime_type))
 
     return attachments
 

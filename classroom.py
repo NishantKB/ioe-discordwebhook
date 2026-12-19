@@ -27,7 +27,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/classroom.courses.readonly",
     "https://www.googleapis.com/auth/classroom.rosters.readonly",
     "https://www.googleapis.com/auth/classroom.announcements.readonly",
-    "https://www.googleapis.com/auth/classroom.coursework.students.readonly",
+    "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
     "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
     "https://www.googleapis.com/auth/drive.readonly"
 ]
@@ -90,6 +90,13 @@ def get_credentials():
             creds.refresh(Request())
 
         else:
+            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes", "on"}:
+                raise RuntimeError(
+                    "Google Classroom authorization is missing or does not include "
+                    "all required scopes. Reauthorize locally and update the "
+                    "GOOGLE_TOKEN_JSON GitHub Actions secret."
+                )
+
             flow = InstalledAppFlow.from_client_secrets_file(
                 BASE_DIR / "credentials.json",
                 SCOPES

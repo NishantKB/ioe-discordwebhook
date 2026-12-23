@@ -329,9 +329,8 @@ def notify_discord(notice: dict) -> None:
         posted_at = datetime.now().astimezone().strftime("%Y-%m-%d %I:%M %p")
     lower_title = notice["title"].lower()
     should_ping_everyone = (
-        re.search(r"\bresult\b", lower_title)
-        and re.search(r"\bi year i part\b", lower_title)
-        and re.search(r"\bnew course\b", lower_title)
+        re.search(r"\binfo\b", lower_title)
+        and re.search(r"\bresult\b", lower_title)
     )
     payload = {
         "embeds": [
